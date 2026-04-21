@@ -12,6 +12,35 @@ if TYPE_CHECKING:
     from .hive import ValueInfo
 
 
+def _coerce_bytes(vtype: str, value: object):
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if vtype in ("REG_BINARY", "REG_NONE") and isinstance(value, str):
+        try:
+            return bytes.fromhex(value)
+        except ValueError:
+            return value.encode("utf-8", errors="replace")
+    return None
+
+
+def _fmt_value_md(vtype: str, value: object) -> str:
+    """Format a registry value for markdown (table cell). Max ~120 chars."""
+    raw = _coerce_bytes(vtype, value)
+    if raw is not None:
+        n = len(raw)
+        hex_part = " ".join(f"{b:02x}" for b in raw[:32])
+        return hex_part + (f"  …+{n - 32}B" if n > 32 else f"  ({n}B)")
+    if vtype in ("REG_DWORD", "REG_DWORD_BIG_ENDIAN") and isinstance(value, int):
+        return f"0x{value:08X} ({value})"
+    if vtype == "REG_QWORD" and isinstance(value, int):
+        return f"0x{value:016X} ({value})"
+    if vtype == "REG_MULTI_SZ" and isinstance(value, list):
+        joined = " | ".join(str(s) for s in value)
+        return joined[:120] + ("..." if len(joined) > 120 else "")
+    s = str(value)
+    return s[:120] + ("..." if len(s) > 120 else "")
+
+
 class ReportBuffer:
     """
     Holds the full markdown content of the in-progress report.
@@ -58,9 +87,7 @@ class ReportBuffer:
             "|------|------|-------|",
         ]
         for v in values:
-            val_str = str(v.value)
-            if len(val_str) > 80:
-                val_str = val_str[:77] + "..."
+            val_str = _fmt_value_md(v.value_type, v.value)
             lines.append(f"| `{v.name}` | {v.value_type} | `{val_str}` |")
         lines.append("")
         self._content += "\n" + "\n".join(lines) + "\n\n"
