@@ -8,7 +8,7 @@ key routing while this state is active.
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from .hive import HiveManager, HiveError, SubkeyInfo
 
@@ -34,11 +34,18 @@ class BrowseState:
     pushes a new frame; pressing Escape pops it.
     """
 
-    def __init__(self, hive: HiveManager):
-        self._hive   = hive
-        self._stack: List[List[str]] = [list(hive._parts)]   # stack of path-parts
-        self._idx    = 0       # currently highlighted row
-        self._offset = 0       # first visible row (for scrolling)
+    def __init__(
+        self,
+        hive: HiveManager,
+        filter_fn: Optional[Callable[[List[SubkeyInfo]], List[SubkeyInfo]]] = None,
+    ):
+        self._hive      = hive
+        self._filter_fn = filter_fn
+        # Build full stack from root to current position so Backspace can reach root
+        parts = list(hive._parts)
+        self._stack: List[List[str]] = [parts[:i] for i in range(len(parts) + 1)]
+        self._idx    = 0
+        self._offset = 0
         self._items: List[SubkeyInfo] = []
         self._error: Optional[str] = None
         self._refresh()
@@ -180,7 +187,8 @@ class BrowseState:
     def _refresh(self):
         self._error = None
         try:
-            self._items = self._hive.subkeys_at(self.current_parts)
+            items = self._hive.subkeys_at(self.current_parts)
+            self._items = self._filter_fn(items) if self._filter_fn else items
         except HiveError as e:
             self._error = str(e)
             self._items = []
