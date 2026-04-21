@@ -25,10 +25,18 @@ COMMANDS: List[Command] = [
             usage="unload"),
     Command("cd",     "Navigate the registry tree  (cd alone = root)",
             usage="cd [path]"),
-    Command("show",   "Show values of the current key  (pipe: show > report)",
+    Command("show",    "Show values of the current key",
             usage="show [> report]"),
-    Command("report", "Open markdown editor / generate PDF",
+    Command("hexdump", "Open interactive hex viewer for a value",
+            usage="hexdump <value_name>"),
+    Command("report",       "Open markdown editor / generate PDF",
             usage="report [generate <file.pdf>]"),
+    Command("set-filter",   "Set a persistent filter  (search | timeline)",
+            usage="set-filter search <pattern>  |  timeline <range>",
+            aliases=["sf"]),
+    Command("unset-filter", "Remove the active filter",
+            usage="unset-filter",
+            aliases=["uf"]),
 ]
 
 _BY_NAME: Dict[str, Command] = {}
