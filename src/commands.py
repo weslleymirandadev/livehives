@@ -1,5 +1,3 @@
-"""Forensics commands — no "/" prefix."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -25,7 +23,7 @@ COMMANDS: List[Command] = [
             usage="unload"),
     Command("cd",     "Navigate the registry tree  (cd alone = root)",
             usage="cd [path]"),
-    Command("show",    "Show values of the current key",
+    Command("show",   "Show values of the current key",
             usage="show [> report]"),
     Command("hexdump", "Open interactive hex viewer for a value",
             usage="hexdump <value_name>"),

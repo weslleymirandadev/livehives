@@ -1,5 +1,3 @@
-"""HiveManager — thin wrapper around regipy for forensic registry analysis."""
-
 from __future__ import annotations
 
 import re as _re
@@ -21,7 +19,7 @@ class HiveError(Exception):
 
 class SearchHit(NamedTuple):
     parts:      List[str]
-    match_on:   str              # "key" | "value_name" | "value_data"
+    match_on:   str
     value_name: Optional[str]
     value_type: Optional[str]
     value:      object
@@ -32,10 +30,10 @@ class SearchHit(NamedTuple):
 
 
 class SubkeyInfo(NamedTuple):
-    name:          str
-    subkey_count:  int
-    values_count:  int
-    timestamp:     Optional[datetime]
+    name:         str
+    subkey_count: int
+    values_count: int
+    timestamp:    Optional[datetime]
 
     @property
     def has_children(self) -> bool:
@@ -52,23 +50,11 @@ class ValueInfo(NamedTuple):
     value:      object
 
 
-# ── HiveManager ───────────────────────────────────────────────────────────────
-
 class HiveManager:
-    """
-    Wraps a single regipy RegistryHive.
-
-    Paths use \\ as separator internally; / is accepted as input and
-    normalised automatically.  The current position is tracked as a list
-    of name components so that we only ever load one level at a time.
-    """
-
     def __init__(self):
-        self._hive:    Optional[RegistryHive] = None
-        self._hive_path: Optional[Path]       = None
-        self._parts:   List[str]              = []   # current path components
-
-    # ── state ─────────────────────────────────────────────────────────────────
+        self._hive:      Optional[RegistryHive] = None
+        self._hive_path: Optional[Path]         = None
+        self._parts:     List[str]              = []
 
     @property
     def loaded(self) -> bool:
@@ -82,8 +68,6 @@ class HiveManager:
     def current_path(self) -> str:
         return "\\" + "\\".join(self._parts) if self._parts else "\\"
 
-    # ── load / unload ─────────────────────────────────────────────────────────
-
     def load(self, path: str) -> None:
         p = Path(path)
         if not p.exists():
@@ -93,30 +77,24 @@ class HiveManager:
         except Exception as e:
             raise HiveError(f"Failed to parse hive: {e}") from e
         self._hive_path = p
-        self._parts = []
+        self._parts     = []
 
     def unload(self) -> None:
-        self._hive = None
+        self._hive      = None
         self._hive_path = None
-        self._parts = []
-
-    # ── navigation ────────────────────────────────────────────────────────────
+        self._parts     = []
 
     def cd(self, path_str: str) -> None:
-        """Change current key. path_str may be relative or absolute."""
         self._require_loaded()
         parts = self._resolve(path_str)
-        self._get_key(parts)   # validate before committing
+        self._get_key(parts)
         self._parts = parts
 
     def cd_up(self) -> None:
         if self._parts:
             self._parts.pop()
 
-    # ── query ─────────────────────────────────────────────────────────────────
-
     def subkeys_at(self, parts: Optional[List[str]] = None) -> List[SubkeyInfo]:
-        """Return subkeys at *parts* (default: current location). Lazy — one level only."""
         self._require_loaded()
         key = self._get_key(parts if parts is not None else self._parts)
         result: List[SubkeyInfo] = []
@@ -128,31 +106,18 @@ class HiveManager:
         return result
 
     def values_at(self, parts: Optional[List[str]] = None) -> List[ValueInfo]:
-        """Return values at *parts* (default: current location)."""
         self._require_loaded()
         key = self._get_key(parts if parts is not None else self._parts)
-        result: List[ValueInfo] = []
-        for v in key.iter_values():
-            result.append(ValueInfo(
-                name=v.name or "(Default)",
-                value_type=v.value_type,
-                value=v.value,
-            ))
-        return result
+        return [
+            ValueInfo(name=v.name or "(Default)", value_type=v.value_type, value=v.value)
+            for v in key.iter_values()
+        ]
 
     def key_info(self, parts: Optional[List[str]] = None) -> Tuple[int, int, Optional[datetime]]:
-        """Return (subkey_count, values_count, timestamp) for a key."""
         key = self._get_key(parts if parts is not None else self._parts)
         return key.subkey_count, key.values_count, self._ts(key)
 
     def complete(self, partial: str) -> List[SubkeyInfo]:
-        """
-        Return subkeys matching *partial* for tab completion.
-
-        'partial' may contain separators:  "Soft" → root level
-        "Software/" → children of Software, no prefix filter
-        "Software/Mi" → children of Software starting with Mi
-        """
         self._require_loaded()
         norm = partial.replace("/", "\\")
 
@@ -164,7 +129,7 @@ class HiveManager:
                 return []
         else:
             parent_parts = list(self._parts)
-            prefix = norm
+            prefix       = norm
 
         try:
             subs = self.subkeys_at(parent_parts)
@@ -175,16 +140,7 @@ class HiveManager:
             return subs
         return [s for s in subs if s.name.lower().startswith(prefix.lower())]
 
-    # ── forensic search ───────────────────────────────────────────────────────
-
     def search_iter(self, pattern: str) -> "Iterator[SearchHit]":
-        """
-        Generator yielding SearchHit one at a time.
-
-        Key hits are deduplicated: only the shallowest matching path component
-        is reported.  Descendant keys that match only because an ancestor name
-        matches are suppressed.
-        """
         self._require_loaded()
         rx = self._compile(pattern)
         seen_key_paths: set = set()
@@ -212,7 +168,6 @@ class HiveManager:
                 continue
 
     def search(self, pattern: str, limit: int = 200) -> Tuple[List[SearchHit], bool]:
-        """Batch wrapper around search_iter. Returns (hits, truncated)."""
         hits: List[SearchHit] = []
         for hit in self.search_iter(pattern):
             hits.append(hit)
@@ -226,11 +181,6 @@ class HiveManager:
         end:   Optional[datetime] = None,
         limit: int = 20,
     ) -> List[Tuple[datetime, List[str]]]:
-        """
-        Return keys sorted newest-first.
-        When start/end are given, return all matching keys (up to 500).
-        When neither is given, return the newest `limit` keys.
-        """
         self._require_loaded()
         cap = 500 if (start or end) else limit
         entries: List[Tuple[datetime, List[str]]] = []
@@ -246,10 +196,7 @@ class HiveManager:
         entries.sort(key=lambda e: e[0], reverse=True)
         return entries[:cap]
 
-    # ── internal ──────────────────────────────────────────────────────────────
-
     def _walk(self, start: Optional[List[str]] = None) -> Iterator[Tuple[List[str], NKRecord]]:
-        """Iterative DFS over the entire key tree rooted at start (default: root)."""
         stack = [start if start is not None else []]
         while stack:
             parts = stack.pop()
@@ -288,7 +235,6 @@ class HiveManager:
             raise HiveError(f"Error reading key: {e}") from e
 
     def _resolve(self, path_str: str) -> List[str]:
-        """Resolve a user-supplied path to a list of components."""
         norm = path_str.strip().replace("/", "\\").strip("\\")
         if not norm:
             return []

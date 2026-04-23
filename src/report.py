@@ -1,5 +1,3 @@
-"""ReportBuffer — accumulates show-captures, editable markdown, PDF export."""
-
 from __future__ import annotations
 
 import os
@@ -24,7 +22,6 @@ def _coerce_bytes(vtype: str, value: object):
 
 
 def _fmt_value_md(vtype: str, value: object) -> str:
-    """Format a registry value for markdown (table cell). Max ~120 chars."""
     raw = _coerce_bytes(vtype, value)
     if raw is not None:
         n = len(raw)
@@ -42,21 +39,10 @@ def _fmt_value_md(vtype: str, value: object) -> str:
 
 
 class ReportBuffer:
-    """
-    Holds the full markdown content of the in-progress report.
-
-    Content grows via append_section() (triggered by  show > report).
-    The in-app editor reads/writes get_content()/set_content().
-    Ctrl-S in the editor calls save_to_tmp() which persists to a single
-    temp file (reused across saves).
-    """
-
     def __init__(self):
-        self._content: str = ""
-        self._section_count: int = 0
-        self._tmp_path: Optional[Path] = None
-
-    # ── public API ─────────────────────────────────────────────────────────────
+        self._content:       str            = ""
+        self._section_count: int            = 0
+        self._tmp_path:      Optional[Path] = None
 
     @property
     def section_count(self) -> int:
@@ -75,9 +61,9 @@ class ReportBuffer:
     def append_section(
         self,
         hive_name: str,
-        reg_path: str,
+        reg_path:  str,
         timestamp: Optional[datetime],
-        values: "List[ValueInfo]",
+        values:    "List[ValueInfo]",
     ) -> None:
         ts_s = timestamp.strftime("%Y-%m-%d %H:%M UTC") if timestamp else "—"
         lines = [
@@ -94,7 +80,6 @@ class ReportBuffer:
         self._section_count += 1
 
     def save_to_tmp(self) -> Path:
-        """Write current content to a persistent temp file; return its path."""
         if self._tmp_path is None:
             fd, path = tempfile.mkstemp(suffix=".md", prefix="livehives_report_")
             os.close(fd)
@@ -121,10 +106,9 @@ class ReportBuffer:
                 pdf.line(pdf.get_x(), pdf.get_y(), pdf.get_x() + 180, pdf.get_y())
                 pdf.ln(2)
             elif line.startswith("|"):
-                # skip markdown separator rows (|---|---|)
                 if all(c in "-|: " for c in line):
                     continue
-                cells = [c.strip() for c in line.strip("|").split("|")]
+                cells  = [c.strip() for c in line.strip("|").split("|")]
                 if not cells:
                     continue
                 col_w = pdf.epw / len(cells)

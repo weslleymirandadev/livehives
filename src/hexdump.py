@@ -1,5 +1,3 @@
-"""HexDumpState — interactive hex viewer for registry binary values."""
-
 from __future__ import annotations
 
 from typing import List, Optional, Set, Tuple
@@ -18,37 +16,26 @@ S_LABEL    = "class:status-label"
 S_WARN     = "class:msg-warn"
 
 Frags = List[Tuple[str, str]]
-BPR   = 16   # bytes per row
+BPR   = 16
 
 
 class HexDumpState:
-    """
-    Interactive hex dump viewer for all REG_BINARY values of a key.
-
-    Navigation: ↑↓ scroll rows, Tab/Shift-Tab switch between binary values.
-    Search: live — caller pushes the current query via .set_search().
-    Matches are highlighted; n/N (handled by caller) advance _match_idx.
-    """
-
     def __init__(self, values: List[ValueInfo], path: str):
-        self._path    = path
-        self._all     = values
-        # Prefer binary values; fall back to everything
-        self._binary  = [v for v in values
-                         if isinstance(v.value, (bytes, bytearray))
-                         or (isinstance(v.value, str)
-                             and v.value_type in ("REG_BINARY", "REG_NONE"))]
-        self._pool    = self._binary if self._binary else values
-        self._vidx    = 0
-        self._offset  = 0          # first visible row index
-        self._data: bytes = b""
-        self._query: str  = ""
-        self._matches: List[int]  = []   # byte offsets of match starts
-        self._mlen:   int = 0            # length of each match in bytes
-        self._midx:   int = 0            # current match index
+        self._path   = path
+        self._all    = values
+        self._binary = [v for v in values
+                        if isinstance(v.value, (bytes, bytearray))
+                        or (isinstance(v.value, str)
+                            and v.value_type in ("REG_BINARY", "REG_NONE"))]
+        self._pool   = self._binary if self._binary else values
+        self._vidx   = 0
+        self._offset = 0
+        self._data: bytes     = b""
+        self._query: str      = ""
+        self._matches: List[int] = []
+        self._mlen:   int        = 0
+        self._midx:   int        = 0
         self._load()
-
-    # ── public state ──────────────────────────────────────────────────────────
 
     @property
     def value_count(self) -> int:
@@ -61,8 +48,6 @@ class HexDumpState:
     @property
     def match_count(self) -> int:
         return len(self._matches)
-
-    # ── navigation ────────────────────────────────────────────────────────────
 
     def move_up(self):
         if self._offset > 0:
@@ -91,12 +76,10 @@ class HexDumpState:
             self._midx = (self._midx - 1) % len(self._matches)
             self._scroll_to_match()
 
-    # ── search ────────────────────────────────────────────────────────────────
-
     def set_search(self, query: str):
         if query == self._query:
             return
-        self._query = query
+        self._query   = query
         self._matches = []
         self._mlen    = 0
         self._midx    = 0
@@ -118,52 +101,43 @@ class HexDumpState:
         if self._matches:
             self._scroll_to_match()
 
-    # ── render ────────────────────────────────────────────────────────────────
-
     def render(self, width: int, height: int) -> List[Frags]:
         lines: List[Frags] = []
 
-        # ── header ────────────────────────────────────────────────────────────
         crumb = self._path
         if len(crumb) > width - 4:
             crumb = "..." + crumb[-(width - 7):]
         lines.append([(S_HEADER, f"  {crumb}")])
         lines.append([(S_SEP, "  " + "─" * (width - 4))])
 
-        # ── value info ────────────────────────────────────────────────────────
         v    = self.current_value
         n    = len(self._data)
         nav  = f"  [{self._vidx + 1}/{len(self._pool)}]" if len(self._pool) > 1 else ""
         mstr = (f"  match {self._midx + 1}/{len(self._matches)}"
                 if self._matches else
-                f"  sem resultados" if self._query else "")
+                "  sem resultados" if self._query else "")
         info = f"  {v.name}  [{v.value_type}  {n} bytes]{nav}{mstr}"
         lines.append([(S_LABEL, info)])
         lines.append([(S_SEP, "  " + "─" * (width - 4))])
 
-        # ── hex dump body ─────────────────────────────────────────────────────
-        list_h  = height - 6  # header(2) + info(1) + sep(1) + fsep(1) + hints(1)
+        list_h  = height - 6
         total_r = max(1, (n + BPR - 1) // BPR)
-        # Clamp scroll
         self._offset = max(0, min(self._offset, max(0, total_r - list_h)))
 
-        # Build highlight set for current match
         hi: Set[int] = set()
         if self._matches and self._mlen:
             start = self._matches[self._midx]
             hi    = set(range(start, start + self._mlen))
 
         for row_i in range(list_h):
-            row   = self._offset + row_i
+            row    = self._offset + row_i
             bstart = row * BPR
             if bstart >= n and n > 0:
                 lines.append([("", "")])
                 continue
-            chunk = self._data[bstart: bstart + BPR]
-
+            chunk  = self._data[bstart: bstart + BPR]
             frags: Frags = [(S_OFFSET, f"  {bstart:04x}  ")]
 
-            # two groups of 8 hex bytes
             for gi in range(2):
                 for bi in range(8):
                     ai = bstart + gi * 8 + bi
@@ -174,11 +148,10 @@ class HexDumpState:
                     else:
                         frags.append((S_SEP, "   "))
                 if gi == 0:
-                    frags.append((S_SEP, " "))   # gap between groups
+                    frags.append((S_SEP, " "))
 
             frags.append((S_SEP, " |"))
 
-            # ASCII column
             for bi, b in enumerate(chunk):
                 ai = bstart + bi
                 ch = chr(b) if 0x20 <= b < 0x7F else "·"
@@ -190,15 +163,13 @@ class HexDumpState:
 
             lines.append(frags)
 
-        # Pad to full height
         while len(lines) < 4 + list_h:
             lines.append([("", "")])
 
-        # ── footer ────────────────────────────────────────────────────────────
         lines.append([(S_SEP, "  " + "─" * (width - 4))])
         footer: Frags = [
-            (S_KEY,   " ↑↓"),       (S_LABEL, " rolar  "),
-            (S_KEY,   "^N/^P"),     (S_LABEL, " match  "),
+            (S_KEY,   " ↑↓"),   (S_LABEL, " rolar  "),
+            (S_KEY,   "^N/^P"), (S_LABEL, " match  "),
         ]
         if len(self._pool) > 1:
             footer += [(S_KEY, " tab"), (S_LABEL, " próx. valor  ")]
@@ -207,14 +178,11 @@ class HexDumpState:
         lines.append(footer)
         return lines
 
-    # ── private ───────────────────────────────────────────────────────────────
-
     def _load(self):
         v = self._pool[self._vidx]
         if isinstance(v.value, (bytes, bytearray)):
             self._data = bytes(v.value)
         elif isinstance(v.value, str):
-            # regipy may return REG_BINARY as a hex string
             try:
                 self._data = bytes.fromhex(v.value)
             except ValueError:
@@ -222,9 +190,8 @@ class HexDumpState:
         else:
             self._data = str(v.value).encode("utf-8", errors="replace")
         self._offset = 0
-        # Re-run search with existing query
         q = self._query
-        self._query = ""      # force re-run
+        self._query = ""
         self.set_search(q)
 
     def _scroll_to_match(self):

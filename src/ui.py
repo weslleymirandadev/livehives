@@ -1,27 +1,3 @@
-"""
-AppUI — full-screen terminal interface for livehives.
-
-Normal mode:
-  ┌──────────────────────────────────────────────────┐
-  │  ◆ livehives  [hive]  \\path  [HH:MM]            │
-  ├──────────────────────────────────────────────────┤
-  │  [scrollable command log]                        │
-  │──────────────────────────────────────────────────│
-  │  > _                                             │
-  │──────────────────────────────────────────────────│
-  │  enter cmd  alt+enter force  ↑↓ hist  pgup/dn    │
-  └──────────────────────────────────────────────────┘
-
-Editor mode (report):
-  ┌──────────────────────────────────────────────────┐
-  │  ◆ livehives — editor  /tmp/livehives_report_…   │
-  │──────────────────────────────────────────────────│
-  │  [multiline markdown editor]                     │
-  │──────────────────────────────────────────────────│
-  │  ^S salvar  ^C copiar  ^V colar  shift+del linha  ^X sair │
-  └──────────────────────────────────────────────────┘
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -33,7 +9,6 @@ from typing import List, Optional, Tuple
 
 from prompt_toolkit import Application
 from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText
@@ -49,13 +24,15 @@ from prompt_toolkit.layout.dimension import Dimension as D
 from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.lexers import SimpleLexer
 
-from .browser  import BrowseState
-from .hexdump  import HexDumpState
-from .commands import COMMANDS, Command, lookup
-import re as _fre
-from .hive     import HiveError, HiveManager, SearchHit, SubkeyInfo
-from .report   import ReportBuffer
-from .theme    import PT_STYLE
+from .browser   import BrowseState
+from .commands  import COMMANDS, Command, lookup
+from .completer import CommandCompleter
+from .filter    import FilterState, parse_timeline_arg
+from .hexdump   import HexDumpState
+from .hive      import HiveError, HiveManager, ValueInfo as _VI
+from .pager     import ResultPagerState
+from .report    import ReportBuffer
+from .theme     import PT_STYLE
 
 try:
     import pyperclip as _pyperclip
@@ -64,401 +41,13 @@ except ImportError:
     _CLIPBOARD = False
 
 VERSION = "1.0.0"
+Frags   = List[Tuple[str, str]]
 
-Frags     = List[Tuple[str, str]]
-FragsLine = List[Frags]
-
-
-# ── Command completer ──────────────────────────────────────────────────────────
-
-class CommandCompleter(Completer):
-    """
-    • First word          → command names / aliases
-    • cd / show <partial> → hierarchical registry path completion
-    """
-
-    def __init__(self, hive: HiveManager):
-        self._hive = hive
-
-    def get_completions(self, document: Document, event: CompleteEvent):
-        text = document.text_before_cursor.lstrip()
-        tokens = text.split()
-
-        if len(tokens) == 0 or (len(tokens) == 1 and not text.endswith(" ")):
-            partial = tokens[0] if tokens else ""
-            for cmd in COMMANDS:
-                for candidate in [cmd.name] + cmd.aliases:
-                    if candidate.startswith(partial.lower()):
-                        yield Completion(
-                            candidate,
-                            start_position=-len(partial),
-                            display=FormattedText([
-                                ("class:completion-name", candidate),
-                                ("class:completion-sep",  "  "),
-                                ("class:completion-desc", cmd.description),
-                            ]) if candidate == cmd.name else candidate,
-                            display_meta=cmd.description if candidate == cmd.name
-                                         else f"alias for '{cmd.name}'",
-                        )
-            return
-
-        cmd0 = tokens[0].lower()
-
-        if cmd0 == "load":
-            if len(tokens) > 1:
-                partial_path = tokens[1]
-            elif text.endswith(" "):
-                partial_path = ""
-            else:
-                return
-            yield from self._fs_completions(partial_path)
-            return
-
-        if cmd0 not in ("cd", "show") or not self._hive.loaded:
-            return
-
-        if len(tokens) > 1:
-            partial_path = tokens[1]
-        elif text.endswith(" "):
-            partial_path = ""
-        else:
-            return
-
-        yield from self._path_completions(partial_path)
-
-    def _path_completions(self, partial_path: str):
-        if "/" in partial_path:
-            last_slash = partial_path.rfind("/")
-            parent_str = partial_path[:last_slash]
-            prefix     = partial_path[last_slash + 1:]
-        else:
-            parent_str = ""
-            prefix     = partial_path
-
-        try:
-            parent_parts = (
-                self._hive._resolve(parent_str) if parent_str
-                else list(self._hive._parts)
-            )
-            subkeys = self._hive.subkeys_at(parent_parts)
-        except HiveError:
-            return
-
-        prefix_lower = prefix.lower()
-        for sk in subkeys:
-            if not sk.name.lower().startswith(prefix_lower):
-                continue
-            full = (parent_str + "/" + sk.name) if parent_str else sk.name
-            if sk.has_children:
-                full += "/"
-            yield Completion(
-                full,
-                start_position=-len(partial_path),
-                display=FormattedText([
-                    ("class:completion-name", sk.name + ("/" if sk.has_children else "")),
-                    ("class:completion-sep",  "  "),
-                    ("class:completion-desc", sk.ts_str),
-                ]),
-            )
-
-    def _fs_completions(self, partial_path: str):
-        import os
-        from pathlib import Path
-
-        # Split into directory part and name prefix
-        if partial_path:
-            p = Path(partial_path)
-            # If partial_path ends with a separator, list that directory
-            if partial_path.endswith(("/", os.sep)):
-                parent = p
-                prefix = ""
-            else:
-                parent = p.parent
-                prefix = p.name
-        else:
-            parent = Path(".")
-            prefix = ""
-
-        try:
-            entries = sorted(parent.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
-        except (PermissionError, FileNotFoundError, OSError):
-            return
-
-        # Directory prefix to preserve (everything up to and including the last /)
-        sep_idx    = max(partial_path.rfind("/"), partial_path.rfind(os.sep))
-        dir_prefix = partial_path[:sep_idx + 1] if sep_idx >= 0 else ""
-
-        prefix_lower = prefix.lower()
-        for entry in entries:
-            if not entry.name.lower().startswith(prefix_lower):
-                continue
-            is_dir = entry.is_dir()
-            full   = dir_prefix + entry.name + ("/" if is_dir else "")
-
-            yield Completion(
-                full,
-                start_position=-len(partial_path),
-                display=FormattedText([
-                    ("class:completion-name", entry.name + ("/" if is_dir else "")),
-                ]),
-                display_meta="dir" if is_dir else entry.suffix or "file",
-            )
-
-
-# ── ResultPagerState ──────────────────────────────────────────────────────────
-
-class ResultPagerState:
-    """
-    Fullscreen scrollable pager for search results.
-
-    Supports streaming: a background thread may call append() and set_title()
-    while render() is called from the main thread.  Python's GIL makes list
-    appends safe without an explicit lock for this read/append pattern.
-    """
-
-    _S_HEADER = "class:header-logo"
-    _S_SEP    = "class:msg-sep"
-    _S_KEY    = "class:status-key"
-    _S_LABEL  = "class:status-label"
-    _S_SPIN   = "class:msg-warn"
-
-    _SPINNER  = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-    def __init__(self, title: str, initial_lines: Optional[List[Frags]] = None):
-        self._title   = title
-        self._lines:  List[Frags] = list(initial_lines) if initial_lines else []
-        self._done    = initial_lines is not None   # batch callers pass initial_lines
-        self._offset  = 0
-        self._spin_i  = 0
-
-    # ── called from worker thread ─────────────────────────────────────────────
-
-    def append(self, line: Frags) -> None:
-        self._lines.append(line)
-
-    def set_title(self, title: str) -> None:
-        self._title = title
-
-    def set_done(self) -> None:
-        self._done = True
-
-    # ── navigation (main thread) ──────────────────────────────────────────────
-
-    def scroll_up(self):
-        if self._offset > 0:
-            self._offset -= 1
-
-    def scroll_down(self):
-        if self._offset < max(0, len(self._lines) - 1):
-            self._offset += 1
-
-    def page_up(self, n: int = 10):
-        self._offset = max(0, self._offset - n)
-
-    def page_down(self, n: int = 10):
-        self._offset = min(max(0, len(self._lines) - 1), self._offset + n)
-
-    # ── render (main thread) ──────────────────────────────────────────────────
-
-    def render(self, width: int, height: int) -> List[Frags]:
-        lines: List[Frags] = []
-        total  = len(self._lines)   # snapshot; worker may append after this
-        list_h = height - 4         # header(2) + footer_sep(1) + footer(1)
-
-        # spinner / done indicator
-        if not self._done:
-            self._spin_i = (self._spin_i + 1) % len(self._SPINNER)
-            spin = self._SPINNER[self._spin_i]
-        else:
-            spin = "✓"
-
-        title = f"{spin} {self._title}"
-        if len(title) > width - 4:
-            title = "..." + title[-(width - 7):]
-        lines.append([(self._S_HEADER, f"  {title}")])
-        lines.append([(self._S_SEP, "  " + "─" * (width - 4))])
-
-        # body — read a snapshot slice (safe with GIL)
-        self._offset = max(0, min(self._offset, max(0, total - list_h)))
-        for row in self._lines[self._offset: self._offset + list_h]:
-            lines.append(row)
-
-        while len(lines) < 2 + list_h:
-            lines.append([("", "")])
-
-        # footer
-        shown_end = min(self._offset + list_h, total)
-        pct = int(100 * shown_end / total) if total else 100
-        pct = min(pct, 100)
-        lines.append([(self._S_SEP, "  " + "─" * (width - 4))])
-        lines.append([
-            (self._S_KEY,   " ↑↓"),      (self._S_LABEL, " rolar  "),
-            (self._S_KEY,   "PgUp/Dn"),  (self._S_LABEL, " página  "),
-            (self._S_KEY,   "backspace"), (self._S_LABEL, " sair  "),
-            (self._S_LABEL, f"  {self._offset + 1 if total else 0}–{shown_end}/{total}  {pct}%"),
-        ])
-        return lines
-
-
-# ── ConversationFramebuffer ────────────────────────────────────────────────────
-
-class ConversationFramebuffer:
-    """Scrollable log of command invocations and their outputs."""
-
-    def __init__(self):
-        self._lines: List[Frags] = []
-        self._scroll  = 0
-        self._width   = 80
-        self._height  = 20
-        self._browser:  Optional[BrowseState]      = None
-        self._hexdump:  Optional[HexDumpState]     = None
-        self._pager:    Optional[ResultPagerState]  = None
-
-    def resize(self, width: int, height: int):
-        self._width  = width
-        self._height = height
-
-    def clear(self):
-        self._lines.clear()
-        self._scroll   = 0
-        self._browser  = None
-        self._hexdump  = None
-        self._pager    = None
-
-    # ── browse mode ───────────────────────────────────────────────────────────
-
-    def enter_browse(self, state: BrowseState):
-        self._browser = state
-
-    def exit_browse(self):
-        self._browser = None
-
-    @property
-    def browsing(self) -> bool:
-        return self._browser is not None
-
-    # ── hexdump mode ──────────────────────────────────────────────────────────
-
-    def enter_hexdump(self, state: HexDumpState):
-        self._hexdump = state
-
-    def exit_hexdump(self):
-        self._hexdump = None
-
-    @property
-    def hexdumping(self) -> bool:
-        return self._hexdump is not None
-
-    # ── pager mode ────────────────────────────────────────────────────────────
-
-    def enter_pager(self, state: ResultPagerState):
-        self._pager = state
-
-    def exit_pager(self):
-        self._pager = None
-
-    @property
-    def paging(self) -> bool:
-        return self._pager is not None
-
-    # ── write API ─────────────────────────────────────────────────────────────
-
-    def push_log_entry(self, cmd_text: str, output: List[Frags], success: bool = True):
-        ts      = datetime.now().strftime("%H:%M")
-        dot_cls = "class:msg-success" if success else "class:msg-error"
-        batch: List[Frags] = []
-        batch.append([
-            (dot_cls,         "  ●"),
-            ("class:msg-text", f"  {cmd_text}"),
-            ("class:msg-sep",  f"  {ts}"),
-        ])
-        for frags in output:
-            batch.append([("", "  ")] + frags)
-        batch.append([("", "")])
-        self._lines.extend(batch)
-
-    def push_notice(self, text: str, style: str = "class:msg-sep"):
-        self._lines.append([(style, f"  {text}")])
-
-    def push_welcome(self, title: str, version: str):
-        self._lines.append([("", "")])
-        self._lines.append([
-            ("class:header-logo", f"  ◆ {title}"),
-            ("class:header-cost", f"  v{version}"),
-        ])
-        self._lines.append([("", "")])
-        self._lines.append([("class:msg-sep",
-            "  Comandos: load  cd  show  report  help  exit")])
-        self._lines.append([("", "")])
-
-    # ── scroll ────────────────────────────────────────────────────────────────
-
-    def scroll_up(self, n: int = 3):
-        max_off = max(0, len(self._lines) - self._height)
-        self._scroll = min(self._scroll + n, max_off)
-
-    def scroll_down(self, n: int = 3):
-        self._scroll = max(0, self._scroll - n)
-
-    def scroll_top(self):
-        self._scroll = max(0, len(self._lines) - self._height)
-
-    def scroll_bottom(self):
-        self._scroll = 0
-
-    # ── render ────────────────────────────────────────────────────────────────
-
-    def render(self) -> FormattedText:
-        w, h_term = shutil.get_terminal_size((80, 24))
-        self._width  = w
-        self._height = max(1, h_term - 5)
-        h = self._height
-
-        if self._browser:
-            lines = self._browser.render(self._width, h)
-        elif self._hexdump:
-            lines = self._hexdump.render(self._width, h)
-        elif self._pager:
-            lines = self._pager.render(self._width, h)
-        else:
-            total = len(self._lines)
-            start = max(0, total - h - self._scroll)
-            lines = self._lines[start: start + h]
-
-        frags: List[Tuple[str, str]] = []
-        for i, line in enumerate(lines):
-            if i > 0:
-                frags.append(("", "\n"))
-            frags.extend(line) if line else frags.append(("", " "))
-
-        for _ in range(h - len(lines)):
-            frags.append(("", "\n "))
-
-        return FormattedText(frags)
-
-
-# ── Static UI controls ─────────────────────────────────────────────────────────
 
 def _border_ctrl() -> FormattedTextControl:
     def _t() -> FormattedText:
         w, _ = shutil.get_terminal_size((80, 24))
         return FormattedText([("class:input-border", "─" * (w - 1))])
-    return FormattedTextControl(text=_t, focusable=False)
-
-
-def _header_ctrl(hive: HiveManager, title: str) -> FormattedTextControl:
-    def _t() -> FormattedText:
-        ts = datetime.now().strftime("%H:%M")
-        frags: List[Tuple[str, str]] = [("class:header-logo", f" ◆ {title}")]
-        if hive.loaded:
-            frags += [
-                ("class:msg-sep",      "  ·  "),
-                ("class:header-model", hive.hive_name),
-                ("class:msg-sep",      "  "),
-                ("class:header-cost",  hive.current_path),
-            ]
-        frags += [("class:msg-sep", f"  [{ts}]")]
-        return FormattedText(frags)
     return FormattedTextControl(text=_t, focusable=False)
 
 
@@ -494,138 +83,122 @@ def _prompt_ctrl(browse_flag: dict, hexdump_flag: dict) -> FormattedTextControl:
     return FormattedTextControl(text=_t, focusable=False)
 
 
-# ── Filter state ──────────────────────────────────────────────────────────────
+class ConversationFramebuffer:
+    def __init__(self):
+        self._lines:   List[Frags]             = []
+        self._scroll   = 0
+        self._width    = 80
+        self._height   = 20
+        self._browser:  Optional[BrowseState]     = None
+        self._hexdump:  Optional[HexDumpState]    = None
+        self._pager:    Optional[ResultPagerState] = None
 
-class FilterState:
-    """Persistent filter applied to show output and the cd browser."""
+    def resize(self, width: int, height: int):
+        self._width  = width
+        self._height = height
 
-    def __init__(
-        self,
-        kind:    str,
-        pattern: Optional[str]   = None,
-        start:   Optional[datetime] = None,
-        end:     Optional[datetime] = None,
-    ):
-        self.kind    = kind     # "grep" | "search" | "timeline"
-        self.pattern = pattern
-        self.start   = start
-        self.end     = end
-        self._rx = _fre.compile(pattern, _fre.IGNORECASE) if pattern else None
+    def clear(self):
+        self._lines.clear()
+        self._scroll  = 0
+        self._browser = self._hexdump = self._pager = None
 
-    # ── label shown in header ─────────────────────────────────────────────────
+    def enter_browse(self, state: BrowseState):
+        self._browser = state
 
-    def label(self) -> str:
-        if self.kind in ("grep", "search"):
-            return f"{self.kind}:{self.pattern}"
-        parts = []
-        if self.start:
-            parts.append(self.start.strftime("%d/%m/%Y %H:%M"))
-        if self.end:
-            parts.append(self.end.strftime("%d/%m/%Y %H:%M"))
-        return "timeline:" + "→".join(parts)
+    def exit_browse(self):
+        self._browser = None
 
-    # ── value-level matching ──────────────────────────────────────────────────
+    @property
+    def browsing(self) -> bool:
+        return self._browser is not None
 
-    def value_matches(self, name: str, value_str: str) -> bool:
-        if self._rx is None:
-            return True
-        # both grep and search match on value name or data
-        return bool(self._rx.search(name) or self._rx.search(value_str))
+    def enter_hexdump(self, state: HexDumpState):
+        self._hexdump = state
 
-    # ── subkey-level matching (for browser filter_fn) ─────────────────────────
+    def exit_hexdump(self):
+        self._hexdump = None
 
-    def subkey_filter(self, items: "List[SubkeyInfo]") -> "List[SubkeyInfo]":
-        if self.kind == "timeline":
-            return [sk for sk in items if self._ts_ok(sk.timestamp)]
-        if self.kind == "search" and self._rx:
-            return [sk for sk in items if self._rx.search(sk.name)]
-        return items  # grep: can't pre-filter without loading values
+    @property
+    def hexdumping(self) -> bool:
+        return self._hexdump is not None
 
-    def _ts_ok(self, ts: Optional[datetime]) -> bool:
-        if ts is None:
-            return False
-        if self.start and ts < self.start:
-            return False
-        if self.end and ts > self.end:
-            return False
-        return True
+    def enter_pager(self, state: ResultPagerState):
+        self._pager = state
 
-    def key_ts_matches(self, ts: Optional[datetime]) -> bool:
-        if self.kind != "timeline":
-            return True
-        return self._ts_ok(ts)
+    def exit_pager(self):
+        self._pager = None
 
+    @property
+    def paging(self) -> bool:
+        return self._pager is not None
 
-# ── Timeline argument parser ───────────────────────────────────────────────────
+    def push_log_entry(self, cmd_text: str, output: List[Frags], success: bool = True):
+        ts      = datetime.now().strftime("%H:%M")
+        dot_cls = "class:msg-success" if success else "class:msg-error"
+        batch: List[Frags] = []
+        batch.append([
+            (dot_cls,          "  ●"),
+            ("class:msg-text", f"  {cmd_text}"),
+            ("class:msg-sep",  f"  {ts}"),
+        ])
+        for frags in output:
+            batch.append([("", "  ")] + frags)
+        batch.append([("", "")])
+        self._lines.extend(batch)
 
-def _parse_timeline_arg(arg: str) -> Tuple[Optional[datetime], Optional[datetime], int]:
-    """
-    Parse timeline argument. Returns (start, end, limit).
-    Accepted forms:
-      <empty>                              → last 20 keys
-      <n>                                 → last n keys
-      DD/MM/YYYY                          → whole day
-      DD/MM/YYYY HH:MM-HH:MM             → single day, time window
-      DD/MM/YYYY-DD/MM/YYYY              → date range, full days
-      DD/MM/YYYY-DD/MM/YYYY HH:MM-HH:MM  → date range + time window
-    """
-    import re as _re2
+    def push_notice(self, text: str, style: str = "class:msg-sep"):
+        self._lines.append([(style, f"  {text}")])
 
-    arg = arg.strip()
-    if not arg:
-        return None, None, 20
-    if arg.isdigit():
-        return None, None, int(arg)
+    def push_welcome(self, title: str, version: str):
+        self._lines += [
+            [("", "")],
+            [("class:header-logo", f"  ◆ {title}"), ("class:header-cost", f"  v{version}")],
+            [("", "")],
+            [("class:msg-sep", "  Comandos: load  cd  show  report  help  exit")],
+            [("", "")],
+        ]
 
-    D = r'\d{2}/\d{2}/\d{4}'
-    T = r'\d{2}:\d{2}'
+    def scroll_up(self, n: int = 3):
+        max_off = max(0, len(self._lines) - self._height)
+        self._scroll = min(self._scroll + n, max_off)
 
-    from datetime import timezone as _tz
+    def scroll_down(self, n: int = 3):
+        self._scroll = max(0, self._scroll - n)
 
-    def pd(s: str) -> datetime:
-        return datetime.strptime(s, "%d/%m/%Y").replace(tzinfo=_tz.utc)
+    def scroll_top(self):
+        self._scroll = max(0, len(self._lines) - self._height)
 
-    def pt(s: str) -> Tuple[int, int]:
-        t = datetime.strptime(s, "%H:%M")
-        return t.hour, t.minute
+    def scroll_bottom(self):
+        self._scroll = 0
 
-    def combine(base: datetime, hm: Tuple[int, int]) -> datetime:
-        return base.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0, tzinfo=_tz.utc)
+    def render(self) -> FormattedText:
+        w, h_term = shutil.get_terminal_size((80, 24))
+        self._width  = w
+        self._height = max(1, h_term - 5)
+        h = self._height
 
-    def end_of_day(base: datetime) -> datetime:
-        return base.replace(hour=23, minute=59, second=59, microsecond=999999, tzinfo=_tz.utc)
+        if self._browser:
+            lines = self._browser.render(self._width, h)
+        elif self._hexdump:
+            lines = self._hexdump.render(self._width, h)
+        elif self._pager:
+            lines = self._pager.render(self._width, h)
+        else:
+            total = len(self._lines)
+            start = max(0, total - h - self._scroll)
+            lines = self._lines[start: start + h]
 
-    # DD/MM/YYYY-DD/MM/YYYY HH:MM-HH:MM
-    m = _re2.fullmatch(rf'({D})-({D})\s+({T})-({T})', arg)
-    if m:
-        return (combine(pd(m.group(1)), pt(m.group(3))),
-                combine(pd(m.group(2)), pt(m.group(4))), 0)
+        frags: List[Tuple[str, str]] = []
+        for i, line in enumerate(lines):
+            if i > 0:
+                frags.append(("", "\n"))
+            frags.extend(line) if line else frags.append(("", " "))
 
-    # DD/MM/YYYY-DD/MM/YYYY
-    m = _re2.fullmatch(rf'({D})-({D})', arg)
-    if m:
-        return pd(m.group(1)), end_of_day(pd(m.group(2))), 0
+        for _ in range(h - len(lines)):
+            frags.append(("", "\n "))
 
-    # DD/MM/YYYY HH:MM-HH:MM
-    m = _re2.fullmatch(rf'({D})\s+({T})-({T})', arg)
-    if m:
-        base = pd(m.group(1))
-        return combine(base, pt(m.group(2))), combine(base, pt(m.group(3))), 0
+        return FormattedText(frags)
 
-    # DD/MM/YYYY
-    m = _re2.fullmatch(rf'({D})', arg)
-    if m:
-        base = pd(m.group(1))
-        return base, end_of_day(base), 0
-
-    raise ValueError(
-        f"Formato inválido: '{arg}'\n"
-        "  Aceito: DD/MM/YYYY  |  DD/MM/YYYY HH:MM-HH:MM  |  "
-        "DD/MM/YYYY-DD/MM/YYYY  |  DD/MM/YYYY-DD/MM/YYYY HH:MM-HH:MM"
-    )
-
-
-# ── AppUI ──────────────────────────────────────────────────────────────────────
 
 class AppUI:
     def __init__(self, title: str = "livehives"):
@@ -641,8 +214,6 @@ class AppUI:
         self._filter:       Optional[FilterState] = None
         self._build_app()
 
-    # ── public API ─────────────────────────────────────────────────────────────
-
     def push_notice(self, text: str, style: str = "class:msg-sep"):
         self._fb.push_notice(text, style)
         if self._app:
@@ -653,13 +224,10 @@ class AppUI:
         if self._app:
             self._app.invalidate()
 
-    # ── app builder ────────────────────────────────────────────────────────────
-
     def _build_app(self):
         self._loading = False
 
-        # ── buffers ───────────────────────────────────────────────────────────
-        input_buf = Buffer(
+        input_buf  = Buffer(
             name="input",
             history=InMemoryHistory(),
             completer=CommandCompleter(self._hive),
@@ -676,7 +244,6 @@ class AppUI:
 
         input_buf.on_text_changed += _on_input_changed
 
-        # ── normal layout ─────────────────────────────────────────────────────
         loading_ctrl = FormattedTextControl(
             text=lambda: FormattedText([("class:msg-bot-label", "  ▋ processando...")]),
             focusable=False,
@@ -737,9 +304,8 @@ class AppUI:
             )],
         )
 
-        # ── editor layout ─────────────────────────────────────────────────────
         def _ed_header() -> FormattedText:
-            tmp = str(self._report.tmp_path) if self._report.tmp_path else "(não salvo)"
+            tmp    = str(self._report.tmp_path) if self._report.tmp_path else "(não salvo)"
             status = f"  {self._editor_status}" if self._editor_status else f"  {tmp}"
             return FormattedText([
                 ("class:header-logo", f" ◆ {self.title} — editor de report"),
@@ -748,11 +314,11 @@ class AppUI:
 
         def _ed_status() -> FormattedText:
             return FormattedText([
-                ("class:status-key",   "^S"),         ("class:status-label", " salvar  "),
-                ("class:status-key",   "^C"),         ("class:status-label", " copiar  "),
-                ("class:status-key",   "^V"),         ("class:status-label", " colar  "),
-                ("class:status-key",   "^K"),          ("class:status-label", " del linha  "),
-                ("class:status-key",   "^X"),         ("class:status-label", " sair"),
+                ("class:status-key",   "^S"),  ("class:status-label", " salvar  "),
+                ("class:status-key",   "^C"),  ("class:status-label", " copiar  "),
+                ("class:status-key",   "^V"),  ("class:status-label", " colar  "),
+                ("class:status-key",   "^K"),  ("class:status-label", " del linha  "),
+                ("class:status-key",   "^X"),  ("class:status-label", " sair"),
             ])
 
         editor_root = HSplit([
@@ -772,15 +338,13 @@ class AppUI:
             Window(FormattedTextControl(_ed_status, focusable=False), height=1),
         ])
 
-        # ── dynamic root ──────────────────────────────────────────────────────
         def _root():
             return editor_root if self._editor_mode else normal_root
 
         layout = Layout(DynamicContainer(_root), focused_element=input_buf)
         self._layout = layout
 
-        # ── key bindings ──────────────────────────────────────────────────────
-        kb        = KeyBindings()
+        kb         = KeyBindings()
         in_editor  = Condition(lambda: self._editor_mode)
         browsing   = Condition(lambda: self._fb.browsing   and not self._editor_mode)
         in_hexdump = Condition(lambda: self._fb.hexdumping and not self._editor_mode)
@@ -788,23 +352,18 @@ class AppUI:
         normal     = Condition(lambda: not self._fb.browsing  and not self._editor_mode
                                        and not self._fb.hexdumping and not self._fb.paging)
 
-        # Normal mode ─────────────────────────────────────────────────────────
-
         @kb.add("enter", filter=normal)
         def _send(event: KeyPressEvent):
             b = event.current_buffer
             if b.complete_state:
                 comp = b.complete_state.current_completion
                 if comp is None:
-                    # Nothing selected → fall through to send the command
                     b.complete_state = None
                 else:
-                    # apply_completion is smart: if already previewed, just closes menu
                     b.apply_completion(comp)
                     b.start_completion(select_first=False)
                     return
-            # Race-condition fallback for filesystem paths only (load):
-            # async completion may not have fired yet after Tab
+            # Race-condition fallback: async FS completion may not have fired yet after Tab
             raw    = b.text.lstrip()
             tokens = raw.split(None, 1)
             if (len(tokens) == 2
@@ -887,8 +446,6 @@ class AppUI:
         def _eof(event: KeyPressEvent):
             event.app.exit()
 
-        # Browse mode ─────────────────────────────────────────────────────────
-
         @kb.add("up", filter=browsing)
         def _br_up(event: KeyPressEvent):
             self._fb._browser.move_up()
@@ -923,24 +480,22 @@ class AppUI:
         def _br_quit(event: KeyPressEvent):
             self._exit_browse(None, event.app)
 
-        # Pager mode ──────────────────────────────────────────────────────────
-
-        @kb.add("up",        filter=in_pager)
+        @kb.add("up",       filter=in_pager)
         def _pg_up(event: KeyPressEvent):
             self._fb._pager.scroll_up()
             event.app.invalidate()
 
-        @kb.add("down",      filter=in_pager)
+        @kb.add("down",     filter=in_pager)
         def _pg_down(event: KeyPressEvent):
             self._fb._pager.scroll_down()
             event.app.invalidate()
 
-        @kb.add("pageup",    filter=in_pager)
+        @kb.add("pageup",   filter=in_pager)
         def _pg_pgup(event: KeyPressEvent):
             self._fb._pager.page_up()
             event.app.invalidate()
 
-        @kb.add("pagedown",  filter=in_pager)
+        @kb.add("pagedown", filter=in_pager)
         def _pg_pgdn(event: KeyPressEvent):
             self._fb._pager.page_down()
             event.app.invalidate()
@@ -952,9 +507,7 @@ class AppUI:
             self._fb.exit_pager()
             event.app.invalidate()
 
-        # Hexdump mode ────────────────────────────────────────────────────────
-
-        @kb.add("up", filter=in_hexdump)
+        @kb.add("up",   filter=in_hexdump)
         def _hx_up(event: KeyPressEvent):
             self._fb._hexdump.move_up()
             event.app.invalidate()
@@ -964,7 +517,7 @@ class AppUI:
             self._fb._hexdump.move_down()
             event.app.invalidate()
 
-        @kb.add("tab", filter=in_hexdump)
+        @kb.add("tab",   filter=in_hexdump)
         def _hx_next_val(event: KeyPressEvent):
             self._fb._hexdump.next_value()
             event.app.invalidate()
@@ -988,8 +541,6 @@ class AppUI:
         @kb.add("c-c",    filter=in_hexdump)
         def _hx_exit(event: KeyPressEvent):
             self._exit_hexdump(event.app)
-
-        # Editor mode ─────────────────────────────────────────────────────────
 
         @kb.add("c-s", filter=in_editor)
         def _ed_save(event: KeyPressEvent):
@@ -1033,14 +584,14 @@ class AppUI:
 
         @kb.add("c-k", filter=in_editor)
         def _ed_del_line(event: KeyPressEvent):
-            buf = event.current_buffer
-            doc = buf.document
+            buf   = event.current_buffer
+            doc   = buf.document
             row   = doc.cursor_position_row
             lines = buf.text.split("\n")
             start = sum(len(lines[i]) + 1 for i in range(row))
             end   = start + len(lines[row])
             if row < len(lines) - 1:
-                end += 1  # include trailing newline
+                end += 1
             buf.text = buf.text[:start] + buf.text[end:]
             buf.cursor_position = min(start, len(buf.text))
             self._editor_status = "linha removida"
@@ -1049,8 +600,6 @@ class AppUI:
         @kb.add("c-x", filter=in_editor)
         def _ed_exit(event: KeyPressEvent):
             self._close_editor(event.app)
-
-        # Global ──────────────────────────────────────────────────────────────
 
         @kb.add("c-l")
         def _redraw(event: KeyPressEvent):
@@ -1064,8 +613,6 @@ class AppUI:
             mouse_support=False,
             refresh_interval=0.5,
         )
-
-    # ── browse helpers ─────────────────────────────────────────────────────────
 
     def _enter_browse(self, app: Application):
         fn = self._filter.subkey_filter if self._filter else None
@@ -1087,7 +634,6 @@ class AppUI:
                         [("class:msg-text", f"→ {self._hive.current_path}")],
                         [("class:msg-sep",  f"   Subkeys: {sc}   Values: {vc}   Last write: {ts_s}")],
                     ],
-                    success=True,
                 )
             except HiveError as e:
                 self._fb.push_log_entry(
@@ -1097,10 +643,7 @@ class AppUI:
                 )
         app.invalidate()
 
-    # ── streaming search ──────────────────────────────────────────────────────
-
     def _start_search_stream(self, pattern: str, app: Application) -> None:
-        """Open pager immediately and fill it from a background thread."""
         pager = ResultPagerState(f"search: {pattern!r}  —  buscando…")
         pager.append([("class:msg-sep", f"  filtro ativo: search {pattern!r}")])
         self._fb.enter_pager(pager)
@@ -1113,10 +656,8 @@ class AppUI:
             count    = 0
             last_inv = _time.monotonic()
             last_path: Optional[str] = None
-
             try:
                 for hit in self._hive.search_iter(pattern):
-                    # path header when key changes
                     path = hit.path_str
                     if path != last_path:
                         pager.append([("class:header-model", f"  {path}")])
@@ -1141,7 +682,7 @@ class AppUI:
 
                     count += 1
                     now = _time.monotonic()
-                    if now - last_inv >= 0.12:   # ~8 fps
+                    if now - last_inv >= 0.12:
                         pager.set_title(f"search: {pattern!r}  —  {count} resultado(s)…")
                         app.invalidate()
                         last_inv = now
@@ -1155,23 +696,19 @@ class AppUI:
 
         _threading.Thread(target=_worker, daemon=True).start()
 
-    # ── hexdump helpers ────────────────────────────────────────────────────────
-
     def _enter_hexdump(self, values, path: str, app: Application):
         self._fb.enter_hexdump(HexDumpState(values, path))
         self._hexdump_flag["on"] = True
-        self._input_buf.text = ""
-        self._input_buf.completer = None   # disable completion while in hexdump
+        self._input_buf.text      = ""
+        self._input_buf.completer = None
         app.invalidate()
 
     def _exit_hexdump(self, app: Application):
         self._fb.exit_hexdump()
-        self._hexdump_flag["on"] = False
+        self._hexdump_flag["on"]  = False
         self._input_buf.text      = ""
         self._input_buf.completer = CommandCompleter(self._hive)
         app.invalidate()
-
-    # ── editor helpers ─────────────────────────────────────────────────────────
 
     def _open_editor(self, app: Application):
         content = self._report.get_content()
@@ -1190,11 +727,8 @@ class AppUI:
         self._layout.focus(self._input_buf)
         app.invalidate()
 
-    # ── command dispatch ───────────────────────────────────────────────────────
-
     @staticmethod
     def _coerce_bytes(vtype: str, value: object) -> Optional[bytes]:
-        """Normalise a registry value to bytes (regipy may return a hex string)."""
         if isinstance(value, (bytes, bytearray)):
             return bytes(value)
         if vtype in ("REG_BINARY", "REG_NONE") and isinstance(value, str):
@@ -1206,7 +740,6 @@ class AppUI:
 
     @staticmethod
     def _fmt_value(vtype: str, value: object, max_width: int = 80) -> str:
-        """Return a human-readable string for a registry value."""
         raw = AppUI._coerce_bytes(vtype, value)
         if raw is not None:
             n        = len(raw)
@@ -1219,60 +752,9 @@ class AppUI:
             return f"0x{value:016X}  ({value})"
         if vtype == "REG_MULTI_SZ" and isinstance(value, list):
             joined = "  |  ".join(str(s) for s in value)
-            if len(joined) > max_width:
-                joined = joined[:max_width - 3] + "..."
-            return joined
+            return (joined[:max_width - 3] + "...") if len(joined) > max_width else joined
         s = str(value)
-        if len(s) > max_width:
-            s = s[:max_width - 3] + "..."
-        return s
-
-    def _fmt_search_hits(
-        self,
-        hits: "List[SearchHit]",
-        truncated: bool,
-        pattern: str,
-        only_data: bool,
-    ) -> "List[Frags]":
-        if not hits:
-            return [[("class:msg-sep", f"  Nenhum resultado para  '{pattern}'")]]
-
-        w, _ = shutil.get_terminal_size((80, 24))
-        col_v = max(10, w - 60)
-        lines: List[Frags] = []
-        last_path: Optional[str] = None
-
-        for h in hits:
-            path = h.path_str
-            if path != last_path:
-                lines.append([("class:header-model", f"  {path}")])
-                last_path = path
-
-            if h.match_on == "key":
-                lines.append([("class:msg-sep", "    [chave]")])
-            else:
-                tag = {
-                    "value_name": ("class:status-key",   "[nome] "),
-                    "value_data": ("class:msg-text",     "[dado] "),
-                }
-                tag_style, tag_label = tag.get(h.match_on, ("class:msg-sep", "[?]    "))
-                val_s = str(h.value)
-                if len(val_s) > col_v:
-                    val_s = val_s[:col_v - 3] + "..."
-                lines.append([
-                    ("", "    "),
-                    (tag_style,           tag_label),
-                    ("class:status-key",  f"{(h.value_name or ''):<24}"),
-                    ("class:msg-sep",     f"  {(h.value_type or ''):<14}  "),
-                    ("class:msg-text",    val_s),
-                ])
-
-        summary_style = "class:msg-warn" if truncated else "class:msg-sep"
-        suffix = f"  (limite 200 atingido)" if truncated else ""
-        lines.append([
-            (summary_style, f"  {len(hits)} resultado(s){suffix}")
-        ])
-        return lines
+        return (s[:max_width - 3] + "...") if len(s) > max_width else s
 
     def _dispatch(self, text: str, app: Application, force_command: bool = False):
         pipe_to_report = False
@@ -1309,7 +791,6 @@ class AppUI:
         self, cmd: Command, arg: str, pipe_to_report: bool, app: Application,
     ) -> Tuple[Optional[List[Frags]], bool]:
 
-        # ── help ──────────────────────────────────────────────────────────────
         if cmd.name == "help":
             W   = 60
             sep = [("class:msg-sep", "  " + "─" * W)]
@@ -1327,10 +808,10 @@ class AppUI:
                         ("timeline", "sf timeline <range>"),
                     ):
                         lines.append([
-                            ("class:msg-sep",   f"    {'':14}"),
-                            ("class:msg-sep",   f"{'·'} "),
+                            ("class:msg-sep",    f"    {'':14}"),
+                            ("class:msg-sep",    "· "),
                             ("class:status-key", f"{sub:<10}"),
-                            ("class:msg-sep",   hint),
+                            ("class:msg-sep",    hint),
                         ])
                 else:
                     lines.append([
@@ -1341,7 +822,6 @@ class AppUI:
             lines.append(sep)
             return lines, True
 
-        # ── load ──────────────────────────────────────────────────────────────
         if cmd.name == "load":
             if not arg:
                 return [[("class:msg-error", "Uso: load <caminho-do-arquivo>")]], False
@@ -1357,7 +837,6 @@ class AppUI:
             except HiveError as e:
                 return [[("class:msg-error", str(e))]], False
 
-        # ── unload ────────────────────────────────────────────────────────────
         if cmd.name == "unload":
             if not self._hive.loaded:
                 return [[("class:msg-error", "Nenhuma hive carregada.")]], False
@@ -1365,7 +844,6 @@ class AppUI:
             self._hive.unload()
             return [[("class:msg-text", f"Hive '{name}' descarregada.")]], True
 
-        # ── cd ────────────────────────────────────────────────────────────────
         if cmd.name == "cd":
             if not self._hive.loaded:
                 return [[("class:msg-error", "Nenhuma hive carregada. Use: load <path>")]], False
@@ -1383,28 +861,24 @@ class AppUI:
             except HiveError as e:
                 return [[("class:msg-error", str(e))]], False
 
-        # ── show ──────────────────────────────────────────────────────────────
         if cmd.name == "show":
             if not self._hive.loaded:
                 return [[("class:msg-error", "Nenhuma hive carregada. Use: load <path>")]], False
             try:
                 sc, vc, ts = self._hive.key_info()
-                ts_s = ts.strftime("%Y-%m-%d %H:%M UTC") if ts else "—"
+                ts_s   = ts.strftime("%Y-%m-%d %H:%M UTC") if ts else "—"
                 values = self._hive.values_at()
                 path   = self._hive.current_path
 
-                # Apply active filter to values
                 if self._filter and self._filter.kind in ("grep", "search"):
-                    filtered_values = [
-                        v for v in values
-                        if self._filter.value_matches(v.name or "", str(v.value))
-                    ]
+                    filtered = [v for v in values
+                                if self._filter.value_matches(v.name or "", str(v.value))]
                     filter_note = (
-                        None if len(filtered_values) == len(values)
-                        else f"  [filter: {len(filtered_values)}/{len(values)} valores]"
+                        None if len(filtered) == len(values)
+                        else f"  [filter: {len(filtered)}/{len(values)} valores]"
                     )
                 else:
-                    filtered_values = values
+                    filtered    = values
                     filter_note = None
 
                 lines: List[Frags] = [
@@ -1412,7 +886,6 @@ class AppUI:
                     [("class:msg-sep", f"   Last write: {ts_s}   Subkeys: {sc}   Values: {vc}")],
                 ]
 
-                # Timeline filter: warn if key is outside the range
                 if self._filter and self._filter.kind == "timeline":
                     if not self._filter.key_ts_matches(ts):
                         lines.append([("class:msg-warn",
@@ -1421,15 +894,13 @@ class AppUI:
                 if filter_note:
                     lines.append([("class:msg-warn", filter_note)])
 
-                if filtered_values:
+                if filtered:
                     w, _ = shutil.get_terminal_size((80, 24))
-                    col_n = 24
-                    col_t = 14
+                    col_n, col_t = 24, 14
                     col_v = max(10, w - col_n - col_t - 10)
-                    hdr   = f"  {'Nome':<{col_n}} {'Tipo':<{col_t}} Valor"
-                    lines.append([("class:msg-sep", hdr)])
+                    lines.append([("class:msg-sep", f"  {'Nome':<{col_n}} {'Tipo':<{col_t}} Valor")])
                     lines.append([("class:msg-sep", "  " + "─" * (col_n + col_t + col_v + 4))])
-                    for v in filtered_values:
+                    for v in filtered:
                         val_s = self._fmt_value(v.value_type, v.value, col_v)
                         lines.append([
                             ("class:msg-sep",    "  "),
@@ -1454,7 +925,6 @@ class AppUI:
             except HiveError as e:
                 return [[("class:msg-error", str(e))]], False
 
-        # ── report ────────────────────────────────────────────────────────────
         if cmd.name == "report":
             sub  = arg.split(None, 1)
             sub0 = sub[0].lower() if sub else ""
@@ -1469,11 +939,9 @@ class AppUI:
                 except Exception as e:
                     return [[("class:msg-error", str(e))]], False
 
-            # No subcommand (or unrecognised): open in-app editor
             self._open_editor(app)
             return None, True
 
-        # ── hexdump ───────────────────────────────────────────────────────────
         if cmd.name == "hexdump":
             if not self._hive.loaded:
                 return [[("class:msg-error", "Nenhuma hive carregada.")]], False
@@ -1493,12 +961,10 @@ class AppUI:
                 return [[("class:msg-warn",
                     f"  '{match.name}' é {match.value_type} — não binário. "
                     f"Use show para ver o valor.")]], False
-            from .hive import ValueInfo as _VI
             coerced = _VI(name=match.name, value_type=match.value_type, value=raw)
             self._enter_hexdump([coerced], self._hive.current_path, app)
             return None, True
 
-        # ── set-filter ────────────────────────────────────────────────────────
         if cmd.name == "set-filter":
             if not self._hive.loaded:
                 return [[("class:msg-error", "Nenhuma hive carregada.")]], False
@@ -1511,16 +977,16 @@ class AppUI:
                 if not sub_arg:
                     return [[("class:msg-error", "Uso: set-filter search <pattern>")]], False
                 try:
-                    self._hive._compile(sub_arg)   # validate regex early
+                    self._hive._compile(sub_arg)
                 except HiveError as e:
                     return [[("class:msg-error", str(e))]], False
                 self._filter = FilterState("search", pattern=sub_arg)
                 self._start_search_stream(sub_arg, app)
-                return None, True   # pager takes the screen
+                return None, True
 
-            elif sub == "timeline":
+            if sub == "timeline":
                 try:
-                    start, end, limit = _parse_timeline_arg(sub_arg)
+                    start, end, limit = parse_timeline_arg(sub_arg)
                 except ValueError as e:
                     return [[("class:msg-error", str(e))]], False
                 try:
@@ -1528,8 +994,9 @@ class AppUI:
                 except HiveError as e:
                     return [[("class:msg-error", str(e))]], False
                 self._filter = FilterState("timeline", start=start, end=end)
-                lines: List[Frags] = []
-                lines.append([("class:msg-sep", f"  filtro ativo: timeline {sub_arg or '(recentes)'}")])
+                lines: List[Frags] = [
+                    [("class:msg-sep", f"  filtro ativo: timeline {sub_arg or '(recentes)'}")],
+                ]
                 if not entries:
                     label = (f"Nenhuma chave no intervalo  {sub_arg}" if (start or end)
                              else "Nenhum timestamp encontrado.")
@@ -1544,16 +1011,14 @@ class AppUI:
                     path = "\\" + "\\".join(parts) if parts else "\\"
                     lines.append([
                         ("class:header-cost", f"  {ts_s}  "),
-                        ("class:msg-text",     path),
+                        ("class:msg-text",    path),
                     ])
                 if len(entries) == 500:
                     lines.append([("class:msg-warn", "  (limite de 500 resultados atingido)")])
                 return lines, True
 
-            else:
-                return [[("class:msg-error", f"Subcomando desconhecido: '{sub}'. Use search ou timeline.")]], False
+            return [[("class:msg-error", f"Subcomando desconhecido: '{sub}'. Use search ou timeline.")]], False
 
-        # ── unset-filter ──────────────────────────────────────────────────────
         if cmd.name == "unset-filter":
             if self._filter is None:
                 return [[("class:msg-sep", "  Nenhum filtro ativo.")]], True
@@ -1561,8 +1026,6 @@ class AppUI:
             return [[("class:msg-text", "  Filtro removido.")]], True
 
         return [[("class:msg-error", f"Sem handler para '{cmd.name}'")]], False
-
-    # ── run ───────────────────────────────────────────────────────────────────
 
     async def run_async(self):
         self._fb.push_welcome(self.title, VERSION)
